@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from collections import defaultdict
 from filter_v2 import LimitCalculator
-from utils import app_state, ConfigManager, get_system_time
+from utils import app_state, ConfigManager, get_system_time, find_stepct_dir
 class CSVClassifierCore:
     def __init__(self, step_dir):
         """
@@ -18,18 +18,46 @@ class CSVClassifierCore:
         self.step_dir = step_dir
 
     def log(self, message):
-        print(f"[CSV Classifier] {message}")
+        print(f"[STEPCT解析] {message}")
 
     def _get_ct_event_base_path(self):
-        """共用邏輯：取得 CT_EVENT 的基礎路徑並返回 Path 物件"""
-        return Path(os.path.join(self.step_dir, "COMPONENT", "CT_EVENT"))
+        """共用邏輯：取得 CT_EVENT 的基礎路徑並返回 Path 物件（統一路徑拼接，與 TRACE/RAW 同一根目錄）"""
+        return Path(self.step_dir) / "COMPONENT" / "CT_EVENT"
+
+    def _get_ct_event_bof_path(self):
+        """取得 CT_EVENT_Bof 備份資料夾路徑（與 CT_EVENT 同層）"""
+        return Path(self.step_dir) / "COMPONENT" / "CT_EVENT_Bof"
+
+    def backup_ct_event_before_filter(self):
+        """STEPCT 過濾（去噪）前，先將既有 CT_EVENT 完整複製到同層的 CT_EVENT_Bof。
+        每次過濾前覆蓋更新，確保 Bof 內容為過濾前的原始快照。"""
+        src_dir = self._get_ct_event_base_path()
+        if not src_dir.is_dir():
+            self.log("CT_EVENT 目錄不存在，跳過過濾前備份。")
+            return None
+
+        bof_dir = self._get_ct_event_bof_path()
+        try:
+            # 覆蓋式備份：先移除舊 Bof 再整份複製，避免殘留過期檔案
+            if bof_dir.exists():
+                shutil.rmtree(bof_dir)
+            shutil.copytree(src_dir, bof_dir)
+            self.log(f"✅ 過濾前備份完成: {src_dir} -> {bof_dir}")
+            return bof_dir
+        except Exception as e:
+            self.log(f"[警告] CT_EVENT_Bof 備份失敗: {e}")
+            return None
 
     def _sanitize_name(self, name):
         """共用邏輯：過濾不合法的檔名/資料夾字元"""
         return "".join(c if c.isalnum() or c in "_-" else "_" for c in str(name))
 
     def remove_noise_actions(self):
-        """當CT同時存在多個ACTION要刪除雜訊(小的檔案)"""
+        """STEPCT解析過濾：當CT同時存在多個ACTION要刪除雜訊(小的檔案)。
+        過濾前先備份 CT_EVENT -> CT_EVENT_Bof（同層）。"""
+        # === 過濾前備份：CT_EVENT -> CT_EVENT_Bof ===
+        self.backup_ct_event_before_filter()
+
         base = self._get_ct_event_base_path()
         if not base.is_dir():
             return
@@ -56,7 +84,13 @@ class CSVClassifierCore:
                     self.log(f'非常態動作進行刪除: {small_f}')
 
     def build_action_json(self):
-        """處理並建立 Action JSON 邏輯"""
+        """STEPCT解析：處理並建立 Action JSON（LimitCalculator 輸出）。
+        寫入限制值前同樣確保 CT_EVENT -> CT_EVENT_Bof 過濾前備份存在。"""
+        # === 過濾前備份：CT_EVENT -> CT_EVENT_Bof（冪等，已備份則跳過）===
+        bof = self._get_ct_event_bof_path()
+        if not bof.exists():
+            self.backup_ct_event_before_filter()
+
         base = self._get_ct_event_base_path()
         if not base.is_dir():
             return
@@ -86,8 +120,17 @@ class CSVClassifierCore:
         return None
 
     def get_files(self, target_datetime=None):
-        """獲取STEPCT檔案"""
-        base_path = Path(self.step_dir) / "STEPCT"
+        """獲取STEPCT檔案（透過 find_stepct_dir 統一搜索邏輯，
+        若 step_dir 下無 STEPCT 則自動退回 app_state.data_dir，並同步修正 self.step_dir）"""
+        stepct_dir, root_dir = find_stepct_dir(self.step_dir)
+        if stepct_dir is None:
+            self.log(f"[警告] 找不到 STEPCT 資料夾 (嘗試根目錄: {self.step_dir})")
+            return []
+        # 保持所有 COMPONENT\* 相對路徑與 STEPCT 位於同一根目錄
+        if str(root_dir) != str(self.step_dir):
+            self.log(f"STEPCT 根目錄不一致，自動校正: {self.step_dir} -> {root_dir}")
+            self.step_dir = root_dir
+        base_path = stepct_dir
         if target_datetime:
             date_str, hour_str = target_datetime
             pattern = str(base_path / date_str / f"*{date_str}{hour_str}*.csv")
