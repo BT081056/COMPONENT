@@ -1,0 +1,13 @@
+{
+  "path_config": {
+    "data_dir": "/tmp/simdata"
+  },
+  "trace_tasks": [
+    {
+      "name": "A6站_龙门R轴",
+      "base_path": "/tmp/simdata",
+      "station_name": "A6站",
+      "target_axis": "龙门R轴"
+    }
+  ]
+}
