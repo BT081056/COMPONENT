@@ -9,7 +9,7 @@ from tkinter import ttk, scrolledtext, filedialog, messagebox
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
-from utils import app_state, ConfigManager, get_system_time
+from utils import app_state, ConfigManager, get_system_time, find_stepct_dir
 from sklearn.ensemble import IsolationForest
 from sklearn.pipeline import Pipeline
 import traceback
@@ -299,17 +299,25 @@ class PHMDashboardApp:
 
     # ==== 前置 Pipeline 核心修復 ====
     def _run_pipeline(self, base_path, target_datetime, scan_5days=False):
-        """執行 s1(分類去噪) 與 s2(波型追溯) 的核心邏輯"""
+        """執行 s1(STEPCT解析) 與 s2(波型追溯切片) 的核心邏輯"""
         if not PIPELINE_AVAILABLE:
-            self.log("[警告] 找不到 csv_classifier_core 或 wave_segmenter_core，跳過前置 Pipeline。")
+            self.log("[警告] 找不到 csv_classifier_core(STEPCT解析) 或 wave_segmenter_core，跳過前置 Pipeline。")
             return
             
-        self.log("🚀 啟動資料前置處理 Pipeline (CSV分類與波型追溯)...")
+        self.log("🚀 啟動資料前置處理 Pipeline (s1:STEPCT解析 / s2:波型追溯切片)...")
         try:
             curr_date, curr_hour = target_datetime
 
             classifier = CSVClassifierCore(step_dir=base_path)
-            classifier.log = lambda msg: self.log(f"[CSV分類] {msg}")
+            # 統一 STEPCT 搜索邏輯：透過 find_stepct_dir 校正根目錄
+            stepct_dir, root_dir = find_stepct_dir(base_path)
+            if stepct_dir is None:
+                self.log(f"[警告] 未找到 STEPCT 資料夾 (根目錄: {base_path})，仍嘗試以現有路徑執行。")
+            elif str(root_dir) != str(base_path):
+                self.log(f"STEPCT 根目錄校正: {base_path} -> {root_dir}")
+                base_path = root_dir
+                self.base_path_var.set(root_dir)
+            classifier.log = lambda msg: self.log(f"[STEPCT解析] {msg}")
 
             segmenter = WaveSegmenterCore(data_dir=base_path)
             segmenter.log = lambda msg, level='info': self.log(f"[波型追溯] {msg}")
@@ -321,7 +329,7 @@ class PHMDashboardApp:
                 dates_to_run = [(now_dt - timedelta(days=i)).strftime("%Y%m%d") for i in range(4, -1, -1)]
                 
                 for d_str in dates_to_run:
-                    self.log(f"--- 正在分類日期: {d_str} ---")
+                    self.log(f"--- 正在STEPCT解析日期: {d_str} ---")
                     classifier.process_files((d_str, "*"))
 
                 classifier.remove_noise_actions()
@@ -332,7 +340,7 @@ class PHMDashboardApp:
                     segmenter.run_batch(manual_date=d_str, save_img=True)
             else:
                 self.log(f"🚀 啟動【當前最新】資料前置處理: {curr_date} {curr_hour}時...")
-                # 1. 分類當前小時資料
+                # 1. s1: STEPCT解析當前小時資料（過濾前自動備份 CT_EVENT -> CT_EVENT_Bof）
                 classifier.process_files(target_datetime)
                 classifier.remove_noise_actions()
                 classifier.build_action_json()

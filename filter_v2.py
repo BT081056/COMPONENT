@@ -1,13 +1,23 @@
+import os
 import numpy as np
 import json
 from pathlib import Path
 import re
 
+from utils import app_state
+
+
+def _default_limit_root():
+    """STEPCT_limit 統一放置於資料根目錄下（與 STEPCT / COMPONENT 同層），
+    避免使用相對 CWD 的 'STEPCT_limit' 造成各模組搜索位置不一致。"""
+    root = app_state.data_dir or app_state.exe_dir
+    return os.path.join(root, "STEPCT_limit")
+
 
 class LimitCalculator:
-    def __init__(self, data_dir: str = "STEPCT_limit"):
-        self.data_dir = Path(data_dir)
-        self.data_dir.mkdir(exist_ok=True)
+    def __init__(self, data_dir: str = None):
+        self.data_dir = Path(data_dir if data_dir else _default_limit_root())
+        self.data_dir.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
     def hist_freq_filter(data: np.ndarray, bins=50, min_freq=5):

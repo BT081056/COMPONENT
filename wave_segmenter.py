@@ -5,6 +5,7 @@ import os
 import glob
 import json
 import pickle
+import re
 from datetime import datetime
 from PIL import Image, ImageDraw
 from filter_v2 import LimitCalculator
@@ -59,7 +60,42 @@ def load_task_configs(config_file=CONFIG_FILE):
 def find_column(columns, keywords):
     return next((c for c in columns if any(k in c for k in keywords)), None)
 
-def extract_cycles(step_files, model):
+def _load_ct_event_actions(base_path, module_name):
+    """讀取 COMPONENT\\CT_EVENT\\{module} 下的動作 CSV（含 timestamp/ms），
+    依時間排序後供週期切片匹配使用。回傳 (DataFrame|None)。"""
+    ct_dir = os.path.join(base_path, "COMPONENT", "CT_EVENT", str(module_name))
+    if not os.path.isdir(ct_dir):
+        return None
+    frames = []
+    for f in sorted(glob.glob(os.path.join(ct_dir, "*.csv"))):
+        try:
+            df = pd.read_csv(f)
+            if "timestamp" in df.columns and "ms" in df.columns:
+                df["ACTION"] = os.path.splitext(os.path.basename(f))[0]
+                frames.append(df)
+        except Exception as e:
+            print(f"[CT_EVENT] 讀取失敗 {f}: {e}")
+    if not frames:
+        return None
+    merged = pd.concat(frames, ignore_index=True)
+    merged["DT"] = pd.to_datetime(merged["timestamp"], unit="ms", errors="coerce")
+    merged = merged.dropna(subset=["DT"]).sort_values("DT").reset_index(drop=True)
+    return merged
+
+
+def _match_cycle_by_ct_events(cycle_start, cycle_end, ct_df, action_names):
+    """在一個 STEPCT 週期時間窗內，從 CT_EVENT 資料中找出目標動作的實際起止時間。
+    回傳 (start_dt, end_dt, matched_action) 或 None（無匹配資料）。"""
+    if ct_df is None or ct_df.empty:
+        return None
+    win = ct_df[(ct_df["DT"] >= cycle_start) & (ct_df["DT"] <= cycle_end)]
+    hit = win[win["ACTION"].isin(action_names)]
+    if hit.empty:
+        return None
+    return hit["DT"].min(), hit["DT"].max(), hit["ACTION"].iloc[0]
+
+
+def extract_cycles(step_files, model, base_path=None, ct_module=None):
     with tempfile.TemporaryDirectory() as temp_dir:
         temp_files = []
         for f in step_files:
@@ -91,7 +127,7 @@ def extract_cycles(step_files, model):
     maker_keywords = STEPCT_limit.apply_mask_filter(SegbyAction, threshold=0.15)
     KeyWord = '|'.join(maker_keywords)
     if not c_act or not c_gotime:
-        return [], ymd
+        return [], ymd, pd.DataFrame(), None
 
     valid_indices = []
     i = 0
@@ -164,6 +200,11 @@ def extract_cycles(step_files, model):
     
     markers = df_filtered[df_filtered[c_act].str.contains(KeyWord, na=False)]
     markers = markers.sort_values(by=c_gotime).reset_index(drop=True)
+    # === CT_EVENT 匹配資料（以 RAW/MOTOR 驅動時，用同站模組的 CT_EVENT 做數據匹配篩選）===
+    ct_df = None
+    if base_path and ct_module:
+        ct_df = _load_ct_event_actions(base_path, ct_module)
+
     cycles = []
     i = 0
     while i < len(markers) - 1:
@@ -179,11 +220,15 @@ def extract_cycles(step_files, model):
             
             cycles.append((start_time, end_time, start_idx, end_idx, current_act))
         i += 1  # 兩個一組，跳兩筆
-    return cycles, ymd, df_filtered
+    return cycles, ymd, df_filtered, ct_df
 
 
 def execute_trace_analysis(cfg, is_manual=False, manual_date=None, save_img=True, stop_event=None, log_fn=None):
     """
+    波型追溯切片（RAW/MOTOR 驅動版本）：
+    先掃描 COMPONENT\\RAW 與 COMPONENT\\MOTOR 取得實際存在的數據檔案，
+    再以這些檔案的日期/時段去匹配對應的 STEPCT 與 CT_EVENT 進行數據匹配篩選。
+
     cfg 預期包含:
     - base_path: 專案主路徑 (如 C:\\Users\\...\\Alp_BSM_S4_0325)
     - station_name: 工位關鍵字 (如 A6)
@@ -191,41 +236,116 @@ def execute_trace_analysis(cfg, is_manual=False, manual_date=None, save_img=True
     """
     def _log(msg):
         if log_fn: log_fn(msg)
-    # 1. 決定日期與小時 (YMD 用於目錄, YMDH 用於檔案匹配)
-    target_ymd = manual_date or get_system_time().strftime("%Y%m%d")
-    target_ymdh = get_system_time().strftime("%Y%m%d") + '*' + get_system_time().hour if not is_manual else target_ymd+'*'
-    # 2. 自動構建 STEPCT 路徑
-    # 結構: {base_path}\STEPCT\{ymd}\STEPCT_{station_name}_{ymdh}*.csv
-    step_pattern = os.path.join(
-        cfg['base_path'], "STEPCT", f"*{target_ymd}*",
-        f"STEPCT_*{cfg['station_name']}*{target_ymdh}.csv"
-    )
-    # 3. 自動構建 Log 路徑 (RAW 數據)
-    # 結構: {base_path}\COMPONENT\RAW\{station_name}*\{ymd}\{target_axis}*\{ymdh}*.csv
+    # 1. 【RAW/MOTOR 驅動】先掃描 COMPONENT\RAW 與 COMPONENT\MOTOR 實際存在的數據檔案
+    #    結構: {base_path}\COMPONENT\{RAW|MOTOR}\{station_name}*\{ymd}\{target_axis}\*.csv
     raw_pattern = os.path.join(
         cfg['base_path'], "COMPONENT", "RAW", f"*{cfg['station_name']}*",
-        f"*{target_ymd}*", f"*{cfg['target_axis']}*", f"*{target_ymdh}.csv"
+        "*", f"*{cfg['target_axis']}*", "*.csv"
     )
     raw_pattern2 = os.path.join(
         cfg['base_path'], "COMPONENT", "MOTOR", f"*{cfg['station_name']}*",
-        f"*{target_ymd}*", f"*{cfg['target_axis']}*", f"*{target_ymdh}.csv"
+        "*", f"*{cfg['target_axis']}*", "*.csv"
     )
-    
-    
-    s_files = sorted(glob.glob(step_pattern))
-    l_files = sorted(glob.glob(raw_pattern) + glob.glob(raw_pattern2))
-    #print(raw_pattern, s_files, l_files)
-    if not s_files:
-        _log(f"找不到 STEPCT 檔案: {os.path.basename(step_pattern)}")
+    l_files_all = sorted(glob.glob(raw_pattern) + glob.glob(raw_pattern2))
+    if not l_files_all:
+        _log(f"找不到 RAW/MOTOR 檔案: {os.path.basename(raw_pattern)}")
         return 0, 0
-    if not l_files:
-        _log(f"找不到 RAW 檔案: {os.path.basename(raw_pattern)}")
+
+    # 從 RAW/MOTOR 檔案路徑推導出需匹配的日期清單 (YYYYMMDD 資料夾層)
+    def _ymd_from_raw(fp):
+        m = re.search(r'[\\/](\d{8})[\\/]', fp.replace('\\', '/'))
+        if m:
+            return m.group(1)
+        m2 = re.search(r'(\d{8})', os.path.basename(fp))
+        return m2.group(1) if m2 else None
+
+    raw_dates = sorted({d for d in (_ymd_from_raw(f) for f in l_files_all) if d})
+    if manual_date:
+        raw_dates = [d for d in raw_dates if d == str(manual_date)]
+    elif not is_manual:
+        today = get_system_time().strftime("%Y%m%d")
+        raw_dates = [d for d in raw_dates if d == today] or (raw_dates[-1:] if raw_dates else [])
+
+    if not raw_dates:
+        _log("RAW/MOTOR 掃描結果中無符合日期的數據，跳過本任務。")
         return 0, 0
-    # 提取週期
-    cycles, ymd_str, df_step = extract_cycles(s_files, cfg['station_name'])##### (['E:\\STEPCT_A4升降流水线工位_2026041421.csv'], A4升降流水线工位)
-    if not cycles:
-        _log("未發現完整的工站開始/結束週期")
-        return 0, 0
+
+    total_cycles = 0
+    total_outputs = 0
+
+    # 2. 針對每個由 RAW/MOTOR 推導出的日期，去匹配對應的 STEPCT 與 CT_EVENT
+    for ymd in raw_dates:
+        if stop_event and stop_event.is_set():
+            break
+        # STEPCT 路徑: {base_path}\STEPCT\{ymd}\STEPCT_{station_name}_{ymd}{hh}*.csv
+        step_pattern = os.path.join(
+            cfg['base_path'], "STEPCT", ymd,
+            f"STEPCT_*{cfg['station_name']}*{ymd}*.csv"
+        )
+        s_files = sorted(glob.glob(step_pattern))
+        if not s_files:
+            _log(f"[{ymd}] 找不到匹配的 STEPCT 檔案: {step_pattern}")
+            continue
+
+        # 僅取該日期對應的 RAW/MOTOR 檔案
+        l_files = [f for f in l_files_all if _ymd_from_raw(f) == ymd]
+        if not l_files:
+            continue
+
+        # 提取週期並載入同站模組的 CT_EVENT 做數據匹配篩選
+        cycles, ymd_str, df_step, ct_df = extract_cycles(
+            s_files, cfg['station_name'],
+            base_path=cfg['base_path'], ct_module=cfg['station_name']
+        )
+        if ct_df is None:
+            _log(f"[{ymd}] 警告: 找不到 CT_EVENT/{cfg['station_name']} 匹配資料，改用 STEPCT 週期原始時間窗。")
+        if not cycles:
+            _log(f"[{ymd}] 未發現完整的工站開始/結束週期")
+            continue
+
+        total_cycles += len(cycles)
+
+        # 設定儲存路徑: {base_path}\COMPONENT\TRACE\{station_name}\{ymd_str}\{target_axis}
+        out_dir = os.path.join(
+            cfg['base_path'], "COMPONENT", "TRACE",
+            cfg['station_name'], ymd_str, cfg['target_axis']
+        )
+        os.makedirs(out_dir, exist_ok=True)
+
+        # 讀取 RAW/MOTOR 數據
+        df_raw, c_dt, c_val = read_log_data(l_files)
+
+        # 3. 切分與儲存（以 CT_EVENT 匹配結果收窄時間窗）
+        count = 0
+        for s, e, idx_s, idx_e, current_act in cycles:
+            if stop_event and stop_event.is_set(): break
+            seg_s, seg_e = s, e
+            matched_action = current_act
+            ct_match = _match_cycle_by_ct_events(s, e, ct_df, list(ct_df["ACTION"].unique()) if ct_df is not None else [])
+            if ct_match is not None:
+                seg_s, seg_e, matched_action = ct_match
+            seg = df_raw[(df_raw[c_dt] >= seg_s) & (df_raw[c_dt] <= seg_e)]
+            if seg.empty or seg[c_val].max()-seg[c_val].min() < 0.2:
+                continue
+            start_diff = (seg[c_dt].iloc[0] - seg_s).total_seconds()
+
+            end_diff = (seg_e - seg[c_dt].iloc[-1]).total_seconds()
+            if start_diff < THRESHOLD_TIME_DIFF and end_diff < THRESHOLD_TIME_DIFF and seg[c_val].min() > THRESHOLD_MIN_VALUE:
+                time_tag = seg_s.strftime('%H%M%S')
+                base_fn = f"{cfg['station_name']}_{matched_action}_{time_tag}"
+                CTinlimit = True
+                if CTinlimit:
+                    #print(f"模組: {row[c_mod]}, {base_fn}")
+                    seg = seg.drop(columns=['DT'])
+                    seg.to_csv(os.path.join(out_dir, f"{base_fn}.csv"), index=False, encoding='utf-8-sig')
+                    if save_img:
+                        save_segment_image(seg[c_val].values, os.path.join(out_dir, f"{base_fn}.png"))
+                    count += 1
+
+        total_outputs += count
+        _log(f"[{ymd}] RAW/MOTOR 驅動匹配完成: 追溯組數 {count}/{len(cycles)}")
+
+    return total_cycles, total_outputs
     # 設定儲存路徑
     # 輸出到: {base_path}\COMPONENT\TRACE\{station_name}\{ymd_str}\{target_axis}
     out_dir = os.path.join(

@@ -5,6 +5,7 @@ import json
 import time
 import threading
 from datetime import datetime
+from pathlib import Path
 
 DEFAULT_ALERT_TIMES = "07:30, 19:30"
 
@@ -242,6 +243,30 @@ class AppState:
     def data_dir(self):
         return self._data_dir
         #return r"D:\FX\data\BCM-S4\L4_BCM-S4_0630"
+
+def find_stepct_dir(base_path=None):
+    """STEPCT 資料夾搜索的統一入口。
+
+    優先使用傳入的 base_path；若未提供或該路徑下無 STEPCT 子目錄，
+    則退回 app_state.data_dir（其初始化已透過 _determine_data_dir()
+    搜尋各磁碟機中 'STEPCT' 的上一層目錄）。
+    回傳 (stepct_dir: Path|None, root_dir: str)，root_dir 為實際採用的根目錄，
+    確保所有模組以同一根目錄拼接 COMPONENT\\RAW / MOTOR / CT_EVENT / TRACE 等相對路徑。
+    """
+    if base_path:
+        candidate = Path(base_path) / "STEPCT"
+        if candidate.is_dir():
+            return candidate, str(base_path)
+
+    data_dir = app_state.data_dir
+    if data_dir:
+        candidate = Path(data_dir) / "STEPCT"
+        if candidate.is_dir():
+            return candidate, str(data_dir)
+
+    # 找不到 STEPCT 時，仍回傳統一的根目錄供呼叫端記錄與除錯
+    return None, str(data_dir) if data_dir else ""
+
 
 def get_system_time():
     """統一的系統時間獲取器 (支援時光機測試模式)"""
